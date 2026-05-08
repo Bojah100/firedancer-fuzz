@@ -1,0 +1,118 @@
+name: fd_http_server libfuzzer (substrate-seeded)
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: 'Fuzz duration in minutes per worker'
+        required: false
+        default: '60'
+      workers:
+        description: 'Parallel workers'
+        required: false
+        default: '4'
+  schedule:
+    # Daily at 04:00 UTC
+    - cron: '0 4 * * *'
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [1, 2, 3, 4]
+    steps:
+      - name: Checkout firedancer
+        uses: actions/checkout@v4
+        with:
+          repository: firedancer-io/firedancer
+          ref: main
+          path: firedancer
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-15 cmake pkg-config zlib1g-dev libssl-dev
+          cd firedancer
+          ./deps.sh +dev install || true
+
+      - name: Build with libfuzzer + ASAN + UBSAN
+        run: |
+          cd firedancer
+          export CC=clang-15
+          export CXX=clang++-15
+          export EXTRAS="fuzz asan ubsan"
+          make -j$(nproc) fuzz-test_httpserver || \
+          make -j$(nproc) -C src/waltz/http fuzz_httpserver
+
+      - name: Prepare substrate-seeded corpus
+        run: |
+          mkdir -p corpus
+          # Substrate-derived boundary inputs (vertex-reduction priors)
+          # Minimal: empty, single-byte
+          printf "" > corpus/empty
+          printf "G" > corpus/single_g
+          # CL boundary
+          printf "POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\n" > corpus/cl_zero
+          printf "POST / HTTP/1.1\r\nContent-Length: 1844674407370955161\r\n\r\n" > corpus/cl_ulong_div_10
+          printf "POST / HTTP/1.1\r\nContent-Length: 1844674407370955162\r\n\r\n" > corpus/cl_overflow_trigger
+          # WS upgrade
+          printf "GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nSec-WebSocket-Version: 13\r\n\r\n" > corpus/ws_upgrade
+          # Folded header at 8K
+          python3 -c "
+          import sys
+          fold = b'A' * 8000
+          sys.stdout.buffer.write(b'POST / HTTP/1.1\r\nHost: x\r\nX-T:\r\n ' + fold + b'\r\nContent-Length: 0\r\n\r\n')
+          " > corpus/folded_8k
+          # WS frame: unmasked, reserved opcode, oversize 64-bit
+          printf "\x81\x05hello" > corpus/ws_unmasked
+          printf "\x83\x80\x00\x00\x00\x00" > corpus/ws_reserved_opcode
+          # 64-bit length max
+          python3 -c "
+          import sys, struct
+          sys.stdout.buffer.write(b'\x81\xff' + struct.pack('>Q', 0xffffffffffffffff) + b'\x00\x00\x00\x00')
+          " > corpus/ws_64bit_overflow
+          ls -la corpus/
+
+      - name: Run libfuzzer
+        timeout-minutes: ${{ fromJSON(inputs.duration_minutes || '60') }}
+        run: |
+          cd firedancer
+          mkdir -p crashes
+          # Find the built fuzz binary
+          FUZZER=$(find . -name 'fuzz_httpserver*' -type f -executable | head -1)
+          if [ -z "$FUZZER" ]; then
+            echo "fuzzer binary not found; falling back to manual build"
+            clang-15 -fsanitize=fuzzer,address,undefined -O1 -g \
+              -Isrc \
+              src/waltz/http/fuzz_httpserver.c \
+              -o fuzz_httpserver \
+              -L build/native/clang/lib \
+              -lfd_waltz -lfd_ballet -lfd_tls -lfd_util \
+              -lpthread -lm -ldl -lrt
+            FUZZER=./fuzz_httpserver
+          fi
+          $FUZZER \
+            -max_total_time=${{ fromJSON(inputs.duration_minutes || '60') * 60 }} \
+            -artifact_prefix=crashes/worker${{ matrix.worker }}_ \
+            -print_final_stats=1 \
+            -timeout=10 \
+            ../corpus
+
+      - name: Upload crashes (if any)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crashes-worker${{ matrix.worker }}
+          path: firedancer/crashes/
+          if-no-files-found: ignore
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: log-worker${{ matrix.worker }}
+          path: firedancer/fuzz-*.log
+          if-no-files-found: ignore
