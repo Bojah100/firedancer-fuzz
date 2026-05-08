@@ -94,8 +94,10 @@ jobs:
               -lpthread -lm -ldl -lrt
             FUZZER=./fuzz_httpserver
           fi
+          MINUTES=${{ inputs.duration_minutes || '60' }}
+          SECONDS_TOTAL=$(( MINUTES * 60 ))
           $FUZZER \
-            -max_total_time=${{ fromJSON(inputs.duration_minutes || '60') * 60 }} \
+            -max_total_time=$SECONDS_TOTAL \
             -artifact_prefix=crashes/worker${{ matrix.worker }}_ \
             -print_final_stats=1 \
             -timeout=10 \
